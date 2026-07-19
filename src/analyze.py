@@ -76,10 +76,11 @@ def _format_skipped(results):
     return "\n".join(notes) if notes else "（無）"
 
 
-def build_prompt(query, results, competitors=None):
+def build_prompt(query, results, competitors=None, extra_section=""):
     """組出分析 prompt。competitors 為選填，格式：
     [{"name": 競品名稱, "results": [SourceResult, ...]}, ...]
     有給競品時，prompt 會多要求一節「競品比較」，語料也會附上各競品的原始語料。
+    extra_section 為選填，會原樣附加在 prompt 最後（例如網頁模式附加的補充語料區塊）。
     """
     competitors = competitors or []
     corpus_text, corpus_count = _format_corpus(results)
@@ -141,10 +142,12 @@ def build_prompt(query, results, competitors=None):
 """
     if competitor_corpus_blocks:
         prompt += "\n---\n以下是各競品蒐集到的原始語料：\n\n" + "\n\n".join(competitor_corpus_blocks) + "\n"
+    if extra_section:
+        prompt += extra_section
     return prompt
 
 
-def write_no_llm_outputs(query, results, slug, today, competitors=None):
+def write_no_llm_outputs(query, results, slug, today, competitors=None, extra_section=""):
     competitors = competitors or []
     os.makedirs(REPORTS_DIR, exist_ok=True)
     corpus_path = os.path.join(REPORTS_DIR, f"{slug}_{today}_corpus.json")
@@ -162,7 +165,7 @@ def write_no_llm_outputs(query, results, slug, today, competitors=None):
     with open(corpus_path, "w", encoding="utf-8") as f:
         json.dump(corpus_data, f, ensure_ascii=False, indent=2)
 
-    prompt_text = build_prompt(query, results, competitors=competitors)
+    prompt_text = build_prompt(query, results, competitors=competitors, extra_section=extra_section)
     with open(prompt_path, "w", encoding="utf-8") as f:
         f.write(prompt_text)
 
@@ -175,7 +178,7 @@ def write_no_llm_outputs(query, results, slug, today, competitors=None):
     return corpus_path, prompt_path
 
 
-def try_llm_analysis(query, results, slug, today, config, competitors=None):
+def try_llm_analysis(query, results, slug, today, config, competitors=None, extra_section=""):
     """嘗試呼叫 Claude API 產出完整分析報告。
     回傳 (ok, report_text)：ok=False 時 report_text 為 None，呼叫端應改用 write_no_llm_outputs。
     """
@@ -201,7 +204,7 @@ def try_llm_analysis(query, results, slug, today, config, competitors=None):
         print(f"[llm] 憑證檢查失敗（{e}），改用 --no-llm 模式")
         return False, None
 
-    prompt = build_prompt(query, results, competitors=competitors)
+    prompt = build_prompt(query, results, competitors=competitors, extra_section=extra_section)
     print("[llm] 呼叫 Claude API 進行分析...")
     try:
         with client.messages.stream(

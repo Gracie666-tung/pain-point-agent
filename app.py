@@ -7,8 +7,10 @@
 啟動後會印出網址（預設 http://127.0.0.1:8787/），並自動開啟瀏覽器。
 只用 Python 標準函式庫（http.server）+ 專案既有的 src/analyze.py，沒有新增依賴。
 """
+import glob
 import json
 import os
+import re
 import sys
 import threading
 import webbrowser
@@ -37,6 +39,65 @@ def flatten_items(results):
     for r in results:
         out.extend(r.items)
     return out
+
+
+SUPPLEMENT_DATE_RE = re.compile(r"_(\d{8})_supplement\.json$")
+
+
+def find_supplement(product):
+    """尋找 Claude Code 間接蒐集（WebSearch/WebFetch）產出的補充語料檔
+    reports/<slug>_<YYYYMMDD>_supplement.json。若有多份，取檔名日期最新的一份。
+    找不到、或檔案損毀時回傳 None（不視為錯誤，網頁照常運作）。
+    """
+    slug = analyze.slugify(product)
+    pattern = os.path.join(analyze.REPORTS_DIR, f"{slug}_*_supplement.json")
+    matches = glob.glob(pattern)
+    if not matches:
+        return None
+    matches.sort(key=lambda p: SUPPLEMENT_DATE_RE.search(os.path.basename(p)).group(1)
+                 if SUPPLEMENT_DATE_RE.search(os.path.basename(p)) else "")
+    latest = matches[-1]
+    try:
+        with open(latest, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"[web] 補充語料檔讀取失敗（{latest}）：{e}")
+        return None
+
+    items = data.get("items", []) or []
+    counts = {}
+    for item in items:
+        prefix = (item.get("source") or "").split("（")[0].strip() or "其他"
+        counts[prefix] = counts.get(prefix, 0) + 1
+
+    return {
+        "collected_by": data.get("collected_by", ""),
+        "counts": counts,
+        "items": items,
+        "file": os.path.basename(latest),
+    }
+
+
+def format_supplement_corpus(supplement):
+    """把補充語料整理成可附加在分析 prompt 最後的文字區塊。"""
+    if not supplement:
+        return ""
+    items = supplement.get("items", [])
+    lines = []
+    for item in items:
+        lines.append(
+            f"- 來源：{item.get('source', '')} | 日期：{item.get('date', '')} | 連結：{item.get('url', '')}\n"
+            f"  標題：{item.get('title', '')}\n"
+            f"  內容：{item.get('text', '')}"
+        )
+    body = "\n".join(lines) if lines else "（無補充語料）"
+    return (
+        "\n---\n"
+        "## 補充語料（Claude Code 間接蒐集，Threads 原句已查證、Dcard 為搜尋轉述）\n"
+        f"蒐集方式：{supplement.get('collected_by', '')}\n"
+        f"共 {len(items)} 筆：\n\n"
+        f"{body}\n"
+    )
 
 
 def run_analyze(payload):
@@ -69,14 +130,31 @@ def run_analyze(payload):
         c_results = analyze.collect(cname, ALL_SOURCES, limit, config)
         competitors.append({"name": cname, "results": c_results})
 
-    ok, report_text = analyze.try_llm_analysis(product, results, slug, today, config, competitors=competitors)
+    # 主產品若有 Claude Code（WebSearch/WebFetch）間接蒐集的補充語料（Threads/Dcard 等），
+    # 併入分析 prompt。僅套用在主產品，不套用在競品。
+    supplement = find_supplement(product)
+    supplement_out = None
+    if supplement:
+        print(f"[web] 找到補充語料檔：{supplement['file']}（{len(supplement['items'])} 筆）", flush=True)
+        supplement_out = {
+            "collected_by": supplement["collected_by"],
+            "counts": supplement["counts"],
+            "items": supplement["items"],
+        }
+    extra_section = format_supplement_corpus(supplement)
+
+    ok, report_text = analyze.try_llm_analysis(
+        product, results, slug, today, config, competitors=competitors, extra_section=extra_section
+    )
     if ok:
         mode = "llm"
         prompt_text = None
     else:
-        analyze.write_no_llm_outputs(product, results, slug, today, competitors=competitors)
+        analyze.write_no_llm_outputs(
+            product, results, slug, today, competitors=competitors, extra_section=extra_section
+        )
         mode = "prompt"
-        prompt_text = analyze.build_prompt(product, results, competitors=competitors)
+        prompt_text = analyze.build_prompt(product, results, competitors=competitors, extra_section=extra_section)
 
     response = {
         "mode": mode,
@@ -84,6 +162,7 @@ def run_analyze(payload):
         "collected_at": today,
         "sources": source_summary(results),
         "total_items": sum(len(r.items) for r in results),
+        "supplement": supplement_out,
         "competitors": [
             {
                 "name": c["name"],
@@ -243,6 +322,7 @@ button.primary:disabled { opacity: .55; cursor: not-allowed; }
 .stat-card .status-line { font-size: 12px; color: var(--muted); }
 .stat-card .status-line.ok { color: var(--ok); }
 .stat-card .status-line.warn { color: var(--warn); }
+.stat-card .status-line.muted { color: var(--muted); }
 
 .competitor-block { margin-top: 22px; }
 .competitor-block h3 { font-size: 15px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
@@ -443,6 +523,49 @@ function renderStatCards(sources) {
   return html;
 }
 
+function statCard(label, count, statusText, cls) {
+  return '<div class="stat-card">'
+    + '<div class="label">' + label + '</div>'
+    + '<div class="num">' + count + '</div>'
+    + '<div class="status-line ' + cls + '">' + escapeHtml(statusText) + '</div>'
+    + '</div>';
+}
+
+// 主產品專用：PTT / THREADS / DCARD / Reddit / AppStore / GooglePlay 六張卡。
+// THREADS 一律顯示（本工具無法直連，需 Claude Code 補充語料）；
+// DCARD 若有補充語料則顯示補充後的筆數與來源，否則回退顯示直接爬取的略過原因。
+function renderMainStatCards(sources, supplement) {
+  var bySource = {};
+  sources.forEach(function (s) { bySource[s.source] = s; });
+  var cards = [];
+
+  var ptt = bySource['PTT'];
+  if (ptt) cards.push(statCard('PTT', ptt.count, ptt.status === 'ok' ? '正常' : ptt.status, statusClass(ptt.status)));
+
+  if (supplement) {
+    var threadsCount = (supplement.counts && supplement.counts['Threads']) || 0;
+    cards.push(statCard('THREADS', threadsCount, '由 Claude Code 補充', 'ok'));
+  } else {
+    cards.push(statCard('THREADS', 0, '需 Claude Code 補充（工具無法直連）', 'muted'));
+  }
+
+  if (supplement) {
+    var dcardCount = (supplement.counts && supplement.counts['Dcard']) || 0;
+    cards.push(statCard('DCARD', dcardCount, '由 Claude Code 補充', 'ok'));
+  } else {
+    var dcard = bySource['Dcard'];
+    if (dcard) cards.push(statCard('DCARD', dcard.count, dcard.status === 'ok' ? '正常' : dcard.status, statusClass(dcard.status)));
+  }
+
+  ['Reddit', 'AppStore', 'GooglePlay'].forEach(function (name) {
+    var s = bySource[name];
+    if (!s) return;
+    cards.push(statCard(name, s.count, s.status === 'ok' ? '正常' : s.status, statusClass(s.status)));
+  });
+
+  return '<div class="stat-grid">' + cards.join('') + '</div>';
+}
+
 function renderVoiceTable(items) {
   if (!items || !items.length) return '<p class="copy-hint">（本次未蒐集到任何語料）</p>';
   var rows = items.map(function (it) {
@@ -463,7 +586,7 @@ function render(data) {
   html += '<div class="result-heading"><h2>' + escapeHtml(data.product) + '</h2>'
     + '<div class="meta">蒐集時間：' + escapeHtml(data.collected_at) + '　｜　主產品共 ' + data.total_items + ' 筆語料</div></div>';
 
-  html += renderStatCards(data.sources);
+  html += renderMainStatCards(data.sources, data.supplement);
 
   (data.competitors || []).forEach(function (c) {
     html += '<div class="competitor-block"><h3>競品：' + escapeHtml(c.name) + '（共 ' + c.total_items + ' 筆）</h3>'
@@ -479,6 +602,9 @@ function render(data) {
       + '<div class="copy-hint">貼到 Claude 或 Claude Code 即可生成報告。以下為本次蒐集到的原聲清單，供先行瀏覽：</div>'
       + '<h4>主產品：' + escapeHtml(data.product) + '</h4>'
       + renderVoiceTable(data.items)
+      + (data.supplement
+          ? '<h4 style="margin-top:22px">補充語料（' + escapeHtml(data.supplement.collected_by) + '）</h4>' + renderVoiceTable(data.supplement.items)
+          : '')
       + (data.competitor_items || []).map(function (c) {
           return '<h4 style="margin-top:22px">競品：' + escapeHtml(c.name) + '</h4>' + renderVoiceTable(c.items);
         }).join('')
