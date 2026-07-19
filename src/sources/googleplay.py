@@ -1,7 +1,25 @@
 """Google Play：用 google-play-scraper 套件（純 Python，非官方但公開資料）搜尋對應 App，
 再抓評論。找不到對應 App 或套件本身失敗時一律優雅 skip。
 """
-from .common import SourceResult, make_item, is_relevant_title
+import re
+from urllib.parse import quote
+
+from .common import SourceResult, make_item, is_relevant_title, polite_get
+
+
+def _resolve_app_id_from_web(query, config):
+    """從 Play 商店搜尋頁 HTML 解析第一個 package id（置頂結果 appId 缺失時的備援）。"""
+    try:
+        resp = polite_get(
+            f"https://play.google.com/store/search?q={quote(query)}&c=apps&hl=zh-TW&gl=tw",
+            config,
+        )
+        if resp.status_code != 200:
+            return None
+        m = re.search(r"/store/apps/details\?id=([a-zA-Z0-9._]+)", resp.text)
+        return m.group(1) if m else None
+    except Exception:
+        return None
 
 
 def fetch(query, config, limit=50):
@@ -22,6 +40,15 @@ def fetch(query, config, limit=50):
     # 再用共同詞過濾掉搜尋模糊比對出的不相關 App（例如查「Owala」水壺可能比對到
     # 拼字類似但完全無關的「Walaa」叫車 App）。
     relevant = [c for c in candidates if c.get("appId") and is_relevant_title(query, c.get("title", ""))]
+
+    # 置頂卡片 appId 為 None 但標題最相關時（例如查 Line Bank 時的「LINE Bank Taiwan」），
+    # 改抓 Play 搜尋頁 HTML 解析出 package id，避免退而選到次相關 App（如企業版 Biz）。
+    top = candidates[0]
+    if not top.get("appId") and is_relevant_title(query, top.get("title", "")):
+        resolved = _resolve_app_id_from_web(query, config)
+        if resolved:
+            relevant = [{"appId": resolved, "title": top.get("title", query)}]
+
     if not relevant:
         return SourceResult("GooglePlay", status="skipped: 找不到對應 App（可能是實體商品，非 App 產品）")
     app = relevant[0]
