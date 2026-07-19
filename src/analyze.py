@@ -55,29 +55,37 @@ def collect(query, sources, limit, config):
     return results
 
 
-def build_prompt(query, results):
-    corpus_lines = []
+def _format_corpus(results):
+    """把一組 SourceResult 整理成原始語料文字區塊，回傳 (文字, 筆數)。"""
+    lines = []
     for r in results:
         if r.status != "ok" or not r.items:
             continue
         for item in r.items:
-            corpus_lines.append(
+            lines.append(
                 f"- 來源：{item['source']} | 日期：{item.get('date', '')} | 連結：{item['url']}\n"
                 f"  標題：{item['title']}\n"
                 f"  內容：{item['text']}"
             )
-    corpus_text = "\n".join(corpus_lines) if corpus_lines else "（本次未蒐集到任何語料）"
+    text = "\n".join(lines) if lines else "（本次未蒐集到任何語料）"
+    return text, len(lines)
 
-    skipped_notes = []
-    for r in results:
-        if r.status != "ok":
-            skipped_notes.append(f"- {r.source}：{r.status}")
-    skipped_text = "\n".join(skipped_notes) if skipped_notes else "（無）"
 
-    prompt = f"""你是一位資深產品經理，請針對「{query}」這項產品，根據以下使用者真實回饋語料，
-做一份繁體中文（zh-TW）的痛點分析報告，格式為 Markdown，需包含以下四個部分：
+def _format_skipped(results):
+    notes = [f"- {r.source}：{r.status}" for r in results if r.status != "ok"]
+    return "\n".join(notes) if notes else "（無）"
 
-## 1. 痛點聚類排名
+
+def build_prompt(query, results, competitors=None):
+    """組出分析 prompt。competitors 為選填，格式：
+    [{"name": 競品名稱, "results": [SourceResult, ...]}, ...]
+    有給競品時，prompt 會多要求一節「競品比較」，語料也會附上各競品的原始語料。
+    """
+    competitors = competitors or []
+    corpus_text, corpus_count = _format_corpus(results)
+    skipped_text = _format_skipped(results)
+
+    sections = f"""## 1. 痛點聚類排名
 將語料中的抱怨/痛點歸納成幾個群集，依「估計提及頻率」由高到低排序。每個群集附上：
 - 痛點名稱與一句話描述
 - 估計提及頻率（用語料中出現的比例或次數估計，誠實標註這是粗估）
@@ -92,17 +100,46 @@ def build_prompt(query, results):
 ## 4. 資料侷限說明
 誠實說明本次分析的資料侷限，例如：哪些資料源被官方防護機制擋下而未能取得資料、樣本數是否足夠、
 資料是否僅涵蓋特定平台的使用者、時間範圍限制等。以下是實際的資料源狀態，請據此撰寫：
-{skipped_text}
+{skipped_text}"""
+
+    competitor_corpus_blocks = []
+    if competitors:
+        comp_names = "、".join(c["name"] for c in competitors)
+        sections += f"""
+
+## 5. 競品比較
+針對主產品「{query}」與以下競品：{comp_names}，做結構化比較，包含：
+- 主產品與各競品的痛點/優勢對照（表格呈現）
+- 根據上述比較，給主產品「{query}」的市場定位與差異化建議"""
+        for c in competitors:
+            c_text, c_count = _format_corpus(c["results"])
+            c_skipped = _format_skipped(c["results"])
+            competitor_corpus_blocks.append(
+                f"### 競品：{c['name']}（共 {c_count} 筆語料）\n"
+                f"資料源狀態：\n{c_skipped}\n\n{c_text}"
+            )
+
+    intro = f"「{query}」這項產品"
+    if competitors:
+        intro += f"（並比較競品：{'、'.join(c['name'] for c in competitors)}）"
+
+    prompt = f"""你是一位資深產品經理，請針對{intro}，根據以下使用者真實回饋語料，
+做一份繁體中文（zh-TW）的痛點分析報告，格式為 Markdown，需包含以下{5 if competitors else 4}個部分：
+
+{sections}
 
 ---
-以下是蒐集到的原始語料（共 {len(corpus_lines)} 筆）：
+以下是「{query}」蒐集到的原始語料（共 {corpus_count} 筆）：
 
 {corpus_text}
 """
+    if competitor_corpus_blocks:
+        prompt += "\n---\n以下是各競品蒐集到的原始語料：\n\n" + "\n\n".join(competitor_corpus_blocks) + "\n"
     return prompt
 
 
-def write_no_llm_outputs(query, results, slug, today):
+def write_no_llm_outputs(query, results, slug, today, competitors=None):
+    competitors = competitors or []
     os.makedirs(REPORTS_DIR, exist_ok=True)
     corpus_path = os.path.join(REPORTS_DIR, f"{slug}_{today}_corpus.json")
     prompt_path = os.path.join(REPORTS_DIR, f"{slug}_{today}_prompt.md")
@@ -111,11 +148,15 @@ def write_no_llm_outputs(query, results, slug, today):
         "query": query,
         "collected_at": today,
         "sources": [r.to_dict() for r in results],
+        "competitors": [
+            {"name": c["name"], "sources": [r.to_dict() for r in c["results"]]}
+            for c in competitors
+        ],
     }
     with open(corpus_path, "w", encoding="utf-8") as f:
         json.dump(corpus_data, f, ensure_ascii=False, indent=2)
 
-    prompt_text = build_prompt(query, results)
+    prompt_text = build_prompt(query, results, competitors=competitors)
     with open(prompt_path, "w", encoding="utf-8") as f:
         f.write(prompt_text)
 
@@ -128,12 +169,16 @@ def write_no_llm_outputs(query, results, slug, today):
     return corpus_path, prompt_path
 
 
-def try_llm_analysis(query, results, slug, today, config):
+def try_llm_analysis(query, results, slug, today, config, competitors=None):
+    """嘗試呼叫 Claude API 產出完整分析報告。
+    回傳 (ok, report_text)：ok=False 時 report_text 為 None，呼叫端應改用 write_no_llm_outputs。
+    """
+    competitors = competitors or []
     try:
         import anthropic
     except Exception:
         print("[llm] 找不到 anthropic 套件，改用 --no-llm 模式")
-        return False
+        return False, None
 
     try:
         client = anthropic.Anthropic()
@@ -145,12 +190,12 @@ def try_llm_analysis(query, results, slug, today, config):
         )
     except anthropic.AuthenticationError:
         print("[llm] 未偵測到可用的 ANTHROPIC_API_KEY，改用 --no-llm 模式")
-        return False
+        return False, None
     except Exception as e:
         print(f"[llm] 憑證檢查失敗（{e}），改用 --no-llm 模式")
-        return False
+        return False, None
 
-    prompt = build_prompt(query, results)
+    prompt = build_prompt(query, results, competitors=competitors)
     print("[llm] 呼叫 Claude API 進行分析...")
     try:
         with client.messages.stream(
@@ -166,15 +211,15 @@ def try_llm_analysis(query, results, slug, today, config):
         )
     except Exception as e:
         print(f"[llm] 分析過程發生錯誤（{e}），改用 --no-llm 模式")
-        return False
+        return False, None
 
     os.makedirs(REPORTS_DIR, exist_ok=True)
     report_path = os.path.join(REPORTS_DIR, f"{slug}_{today}.md")
+    full_report = f"# {query} 使用者痛點分析報告\n\n" + report_text
     with open(report_path, "w", encoding="utf-8") as f:
-        f.write(f"# {query} 使用者痛點分析報告\n\n")
-        f.write(report_text)
+        f.write(full_report)
     print(f"[llm] 分析完成，報告已寫入：{report_path}")
-    return True
+    return True, full_report
 
 
 def main():
@@ -202,7 +247,7 @@ def main():
         write_no_llm_outputs(args.product, results, slug, today)
         return
 
-    ok = try_llm_analysis(args.product, results, slug, today, config)
+    ok, _ = try_llm_analysis(args.product, results, slug, today, config)
     if not ok:
         write_no_llm_outputs(args.product, results, slug, today)
 
