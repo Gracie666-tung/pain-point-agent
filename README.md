@@ -4,14 +4,28 @@
 評論／討論，整理成一份「痛點排名 → 代表原句 → user story 需求定義 → Now/Next/Later 產品路線圖」
 的分析報告。用途：PM 風格的市場探索工具，方便快速掃描一個產品在網路上被抱怨的重點。
 
-## 安裝
+## 快速開始（第一次使用）
+
+```bash
+git clone https://github.com/Gracie666-tung/pain-point-agent.git
+cd pain-point-agent
+pip3 install -r requirements.txt
+
+python3 app.py          # 開網頁介面（推薦）
+```
+
+瀏覽器會自動開啟 `http://127.0.0.1:8787/`，輸入產品名稱按「查詢」即可。
+沒有 Anthropic API key 也能用——見下方〈API Key 設定〉，會改成「產出分析 Prompt
+讓你貼給 Claude／Claude Code」的模式。
+
+Python 3.12+，只依賴 `requests`、`anthropic`、`google-play-scraper`。
+
+## 安裝（僅命令列）
 
 ```bash
 cd pain_point_agent
 pip install -r requirements.txt
 ```
-
-Python 3.12+，只依賴 `requests`、`anthropic`、`google-play-scraper`。
 
 ## 用法
 
@@ -62,6 +76,21 @@ python src/analyze.py "國泰CUBE"
 因為 Dcard／Reddit 常態性被官方防護擋下，實務上**主力資料源是 PTT，加上 App/Google Play 評論
 （若產品有對應 App）**。報告最後一節「資料侷限說明」會依照當次實際抓取狀況，誠實列出哪些資料源
 被略過及原因，不會隱藏。
+
+### 補充語料：Threads / Dcard 怎麼補
+
+Threads 內文是 JS 動態載入、Dcard 有 Cloudflare，兩者都無法直接爬（已實測，本工具不做規避）。
+實務作法是**請 Claude Code 用網頁搜尋代抓**，存成補充語料檔，工具會自動併入：
+
+1. 跟 Claude Code 說：「幫我補 <產品名> 的 Threads 和 Dcard 語料」。
+2. 請它把結果存成 `reports/<slug>_<日期>_supplement.json`，格式：
+   ```json
+   {"collected_by": "說明文字",
+    "items": [{"source": "Threads（原句查證）", "title": "...", "text": "...", "url": "...", "date": ""}]}
+   ```
+   `source` 開頭建議用 `Threads` / `Dcard` / `彙整來源`，後面括號標註是原句查證或搜尋轉述。
+3. 之後在網頁查同一個產品，就會自動出現 THREADS / DCARD 統計卡片，
+   「複製分析 Prompt」也會把補充語料一起包進去。
 
 ## 網頁模式
 
